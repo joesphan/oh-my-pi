@@ -3,6 +3,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Model,
+	StreamOptions,
 	TextContent,
 	ThinkingContent,
 	ToolCall,
@@ -10,7 +11,8 @@ import type {
 import { type StreamingPartialJsonCarrier, syncToolCallSymbols } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { INVALID_ARGUMENTS_RAW_LIMIT, invalidToolCallArguments } from "../utils/tool-call-arguments";
-import { restoreToolMarkup } from "../utils/tool-markup-defuse";
+import { refusedTextToolCallArguments } from "../utils/stream-markup-healing";
+import { editPayloadTools, restoreToolMarkup } from "../utils/tool-markup-defuse";
 import { buildStringArgsResolver } from "./coercion";
 import { createInbandScanner, getDialectDefinition } from "./factory";
 import type { Dialect, InbandScanEvent, InbandScanner, InbandTool } from "./types";
@@ -75,6 +77,8 @@ export function wrapInbandToolStream(
 	abortOnFabrication = true,
 	/** The request's model, whose host may heal a grammar of its own that the request defused too. */
 	model?: Model<Api>,
+	/** `StreamOptions.textCallLacksIntent`: a call it flags is reported as failed instead. */
+	lacksIntent?: StreamOptions["textCallLacksIntent"],
 ): AssistantMessageEventStreamType {
 	const out = new AssistantMessageEventStream();
 	void (async () => {
@@ -83,7 +87,7 @@ export function wrapInbandToolStream(
 			for await (const event of inner) {
 				switch (event.type) {
 					case "start":
-						projector = new InbandStreamProjector(out, tools, dialect, event.partial, true, model);
+						projector = new InbandStreamProjector(out, tools, dialect, event.partial, true, model, lacksIntent);
 						break;
 					case "thinking_start":
 						projector?.thinkingStart();
@@ -157,6 +161,9 @@ class InbandStreamProjector {
 	readonly #responseOverlapLength: number;
 	readonly #dialect: Dialect;
 	readonly #model: Model<Api> | undefined;
+	readonly #lacksIntent: StreamOptions["textCallLacksIntent"];
+	/** Calls whose arguments keep a copied edit header defused for their payload's parser. */
+	readonly #editTools: ReadonlySet<string>;
 	#partial: AssistantMessage;
 	#text: OpenText;
 	#thinking: OpenThinking;
@@ -182,8 +189,11 @@ class InbandStreamProjector {
 		seed: AssistantMessage,
 		emitEvents: boolean,
 		model?: Model<Api>,
+		lacksIntent?: StreamOptions["textCallLacksIntent"],
 	) {
 		this.#model = model;
+		this.#lacksIntent = lacksIntent;
+		this.#editTools = editPayloadTools(tools);
 		this.#out = out;
 		this.#emitEvents = emitEvents;
 		this.#scanner = createInbandScanner(dialect, {
@@ -246,7 +256,12 @@ class InbandStreamProjector {
 	nativeToolEnd(srcIndex: number, toolCall: ToolCall): void {
 		if (this.#stopped) return;
 		// A structured call copies from the same defused prompt as one written in text.
-		toolCall.arguments = restoreToolMarkup(toolCall.arguments, this.#model, this.#dialect);
+		toolCall.arguments = restoreToolMarkup(
+			toolCall.arguments,
+			this.#model,
+			this.#dialect,
+			this.#editTools.has(toolCall.name),
+		);
 		const entry = this.#nativeBlocks.get(srcIndex);
 		if (entry) {
 			syncToolCall(entry.block, toolCall);
@@ -487,7 +502,9 @@ class InbandStreamProjector {
 		if (!entry) return;
 		entry.block.name = event.name;
 		// What the model copied into its arguments reached it defused; give the tool the original bytes.
-		entry.block.arguments = restoreToolMarkup(event.arguments, this.#model, this.#dialect);
+		entry.block.arguments = this.#lacksIntent?.(event.name, event.arguments)
+			? refusedTextToolCallArguments(JSON.stringify(event.arguments), "no-intent")
+			: restoreToolMarkup(event.arguments, this.#model, this.#dialect, this.#editTools.has(event.name));
 		if (event.rawBlock !== undefined) entry.block.rawBlock = event.rawBlock;
 		if (this.#emitEvents)
 			this.#out.push({
