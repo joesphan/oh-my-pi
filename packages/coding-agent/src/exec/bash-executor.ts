@@ -259,7 +259,13 @@ function traceIndex(value: unknown): value is number {
 
 /** Validate just the changed records, then assemble a complete frame without mutating earlier frames. */
 function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): TraceFrame | undefined {
-	const update: unknown = JSON.parse(trace.snapshotSince(previous?.snapshot.seq ?? 0));
+	let update: unknown;
+	if (typeof trace.snapshotSince === "function") {
+		update = JSON.parse(trace.snapshotSince(previous?.snapshot.seq ?? 0));
+	} else {
+		// Older native bindings predate the delta API: fall back to a full frame.
+		update = { snapshot: JSON.parse(trace.snapshot()), historyStart: 0, historyKeep: 0, unitIndices: null };
+	}
 	if (!isRecord(update)) return;
 	const { snapshot, historyStart, historyKeep, unitIndices } = update;
 	if (!isRecord(snapshot) || !traceIndex(historyStart) || !traceIndex(historyKeep)) return;
@@ -344,6 +350,13 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 			if (version !== last) {
 				started = performance.now();
 				forward(version);
+			}
+		} catch (error) {
+			if (!warned) {
+				logger.warn("Native shell trace poll failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				warned = true;
 			}
 		} finally {
 			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
