@@ -425,6 +425,10 @@ export type GuestFrame =
 	| { t: "history"; reqId: number; before: string; limit?: number; maxBytes?: number }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
+	/** Encrypted speech-to-text request from the browser composer; audio is base64. */
+	| { t: "asr"; reqId: number; data: string; mimeType: string }
+	/** Encrypted text-to-speech request from the browser. */
+	| { t: "tts"; reqId: number; text: string }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
 	| { t: "abort" }
 	/** The `.`/`c` continue shortcut: resume the agent, interrupting a running turn first. */
@@ -491,6 +495,8 @@ export type HostFrame =
 	 * `file`: the identity of the file read, absent on an error or a start-over.
 	 */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| { t: "asr-result"; reqId: number; text?: string; error?: string }
+	| { t: "tts-result"; reqId: number; data?: string; mimeType?: string; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

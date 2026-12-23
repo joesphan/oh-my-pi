@@ -2682,6 +2682,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 		}
 
+		// Publish live-session control before hosting so the dashboard can start
+		// a room at will even when autoStart is off.
+		await this.collabController.startControl();
 		// Host before extension hooks run so a `session_start` dialog is retained for the first writer to join.
 		if (options.autoStartCollab === true) this.collabController.autoStart();
 

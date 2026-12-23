@@ -1,6 +1,7 @@
 import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
 import type { AutocompleteItem, SlashCommand } from "../autocomplete/autocomplete";
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
+import { COLLAB_REMOTE_SLASH_COMMANDS } from "../collab/protocol";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
 import type { AgentSession } from "../session/agent-session";
@@ -236,6 +237,17 @@ async function dispatchBuiltinSlashCommand(
 	// Collab guests run a read-mostly replica: session-mutating builtins are
 	// host-only; the allowlist covers purely local/read-only commands.
 	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
+		if (COLLAB_REMOTE_SLASH_COMMANDS[command.name]) {
+			const guest = runtime.ctx.collabGuest;
+			if (guest.readOnly) {
+				runtime.ctx.showStatus("This collab link is read-only — prompting is disabled");
+			} else {
+				const images = runtime.input?.images;
+				guest.sendPrompt(parsed.text, images && images.length > 0 ? [...images] : undefined);
+				clearSubmittedText(runtime);
+			}
+			return true;
+		}
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {

@@ -463,6 +463,175 @@
 	flex: none;
 }
 
+/* Driving mode: sacrifice transcript height for a large, easy-to-hit mic. */
+.sh-driving .sh-composer {
+	padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+}
+
+.sh-composer-driving .sh-composer-inner {
+	flex-direction: column;
+	align-items: stretch;
+	gap: 10px;
+	padding: 12px 12px 10px;
+}
+
+.sh-composer-driving .sh-composer-input {
+	width: 100%;
+}
+
+.sh-composer-driving .sh-composer-actions {
+	justify-content: flex-end;
+}
+
+.sh-driving-mic-row {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 7px;
+	padding: 6px 0 2px;
+}
+
+.sh-driving-mic {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 88px;
+	height: 88px;
+	flex: none;
+	border-radius: 50%;
+	border: 2px solid var(--border-strong);
+	background: var(--fg);
+	color: var(--fg-inverse);
+	cursor: pointer;
+	box-shadow: 0 8px 22px color-mix(in srgb, var(--fg) 18%, transparent);
+	transition:
+		transform 120ms ease-out,
+		background 120ms ease-out;
+}
+
+.sh-driving-mic:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--fg) 86%, transparent);
+}
+
+.sh-driving-mic:active:not(:disabled) {
+	transform: scale(0.96);
+}
+
+.sh-driving-mic:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
+.sh-driving-mic-on {
+	background: var(--err);
+	color: var(--accent-fg);
+	border-color: var(--err);
+	animation: pulse 1.2s ease-in-out infinite;
+}
+
+.sh-driving-mic-hint {
+	font-size: 12px;
+	color: var(--fg-muted);
+}
+
+.sh-composer-meta {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+	margin-bottom: 8px;
+}
+
+.sh-attachment {
+	position: relative;
+	width: 56px;
+	height: 56px;
+	border-radius: 10px;
+	overflow: hidden;
+	border: 1px solid var(--border);
+	background: var(--bg-raised);
+}
+
+.sh-attachment img {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	display: block;
+}
+
+.sh-attachment-remove {
+	position: absolute;
+	top: 2px;
+	right: 2px;
+	width: 18px;
+	height: 18px;
+	display: grid;
+	place-items: center;
+	padding: 0;
+	border: 1px solid var(--border-strong);
+	border-radius: 50%;
+	background: var(--glass);
+	color: var(--fg);
+	cursor: pointer;
+}
+
+.sh-composer-status {
+	font-size: 12px;
+	color: var(--fg-muted);
+}
+
+.sh-composer-error {
+	font-size: 12px;
+	color: var(--err);
+}
+
+.sh-slash-menu {
+	display: grid;
+	gap: 2px;
+	margin-bottom: 8px;
+	padding: 5px;
+	max-height: 220px;
+	overflow-y: auto;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	background: var(--glass);
+	box-shadow: var(--shadow-card);
+}
+
+.sh-slash-item {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 7px 9px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--fg);
+	text-align: left;
+	cursor: pointer;
+}
+
+.sh-slash-item:hover {
+	background: var(--hover);
+}
+
+.sh-slash-name {
+	font-family: var(--font-mono);
+	font-size: 12.5px;
+	color: var(--fg);
+}
+
+.sh-slash-desc {
+	font-size: 11.5px;
+	color: var(--fg-muted);
+}
+
+.sh-banner-error {
+	border-color: var(--err);
+	color: var(--err);
+}
+
 .sh-composer-ask {
 	display: grid;
 	gap: 10px;
@@ -888,6 +1057,9 @@
 @media (max-width: 640px) {
 	.sh-main {
 		padding: 0 4px 4px;
+	}
+	.sh-driving .sh-transcript {
+		max-height: 56vh;
 	}
 	.sh-brand-slash,
 	.sh-cwd,

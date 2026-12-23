@@ -31,6 +31,11 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
+import { applySessionModelSelector } from "../slash-commands/builtin-modes";
+import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
+import { resolveThinkingArgument } from "../slash-commands/helpers/effort";
+import { parseSlashCommand } from "../slash-commands/helpers/parse";
+import type { ParsedSlashCommand, SlashCommandRuntime } from "../slash-commands/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
@@ -47,6 +52,7 @@ import {
 	encodeFrame,
 	encodeSnapshotChunk,
 	type EncodedFrame,
+	COLLAB_REMOTE_SLASH_COMMANDS,
 	formatCollabLink,
 	formatCollabWebLink,
 	generateRoomId,
@@ -61,6 +67,7 @@ import {
 	publishCollabHost,
 } from "./registry";
 import { CollabSocket } from "./relay-client";
+import { synthesizeAudio, transcribeAudio } from "./speech";
 import {
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
 	copyForReplication,
@@ -216,6 +223,13 @@ function positiveLimit(value: number | undefined, fallback: number, max: number)
 }
 const MAX_PENDING_UI_REQUESTS = 64;
 const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
+const GUEST_COMMAND_HELP = [
+	"Collab commands: /model <selector>, /switch <selector>, /effort [level]",
+	"/compact [mode] [focus], /fresh, /rename <title>, /shake [mode]",
+	"/session [info], /context, /jobs [full|kill <id>|all], /help",
+].join("\n");
+const MAX_ASR_REQUEST_BASE64 = 24 * 1024 * 1024;
+const MAX_TTS_REQUEST_CHARS = 8000;
 /**
  * Outcome of {@link CollabHost.requestGuestUi}. `answered` carries the guest's
  * response (an `undefined` value is a genuine guest cancel); `unavailable`
@@ -959,6 +973,12 @@ export class CollabHost {
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
 				this.#handlePrompt(frame.text, frame.images, frame.followUp === true, fromPeer);
 				break;
+			case "asr":
+				void this.#handleGuestAsr(frame.reqId, frame.data, frame.mimeType, fromPeer);
+				break;
+			case "tts":
+				void this.#handleGuestTts(frame.reqId, frame.text, fromPeer);
+				break;
 			case "abort":
 				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
 				this.#handleAbort(fromPeer);
@@ -1419,6 +1439,16 @@ export class CollabHost {
 			this.#rejectReadOnly("prompting", fromPeer);
 			return;
 		}
+		const trimmed = text.trim();
+		const slash = parseSlashCommand(trimmed);
+		if (slash && slash.text === trimmed && COLLAB_REMOTE_SLASH_COMMANDS[slash.name]) {
+			if (images && images.length > 0) {
+				this.#send({ t: "error", message: `/${slash.name} takes text only` }, fromPeer);
+				return;
+			}
+			void this.#runGuestSlashCommand(slash, fromPeer);
+			return;
+		}
 		const name = peer.name;
 		const content: string | (TextContent | ImageContent)[] =
 			images && images.length > 0 ? [{ type: "text", text }, ...images] : text;
@@ -1445,6 +1475,152 @@ export class CollabHost {
 				logger.warn("collab guest prompt failed", { error: String(err) });
 				this.#send({ t: "error", message: `prompt failed: ${String(err)}` }, fromPeer);
 			});
+	}
+
+	async #runGuestSlashCommand(slash: ParsedSlashCommand, fromPeer: number): Promise<void> {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) {
+			this.#rejectReadOnly("commanding", fromPeer);
+			return;
+		}
+		const session = this.#ctx.session;
+		try {
+			if (slash.name === "help") {
+				session.emitNotice("info", GUEST_COMMAND_HELP, "collab");
+				return;
+			}
+			if (slash.name === "model" || slash.name === "models" || slash.name === "switch") {
+				const selector = slash.args.trim();
+				if (!selector) {
+					const model = session.model;
+					session.emitNotice(
+						"info",
+						model ? `Current model: ${model.provider}/${model.id}` : "No model is currently selected.",
+						"collab",
+					);
+					return;
+				}
+				const result = await applySessionModelSelector(selector, session, this.#ctx.settings);
+				if (!result.ok) {
+					this.#send({ t: "error", message: result.error }, fromPeer);
+					return;
+				}
+				if (result.warning) session.emitNotice("warning", result.warning, "collab");
+				this.#ctx.statusLine.refresh?.();
+				this.#ctx.updateEditorBorderColor?.();
+				session.emitNotice("info", `Model set to ${result.label}.`, "collab");
+				return;
+			}
+			if (slash.name === "effort") {
+				const args = slash.args.trim();
+				if (!args) {
+					const message = session.model?.reasoning
+						? `Thinking: ${session.configuredThinkingLevel() ?? "model default"}\nAvailable: ${session.getAvailableEffortSelectors().join(", ")}`
+						: "The current model does not support thinking levels.";
+					session.emitNotice("info", message, "collab");
+					return;
+				}
+				const resolved = resolveThinkingArgument(session, args);
+				if ("error" in resolved) {
+					this.#send({ t: "error", message: resolved.error }, fromPeer);
+					return;
+				}
+				session.setThinkingLevel(resolved.level);
+				session.emitNotice("info", `Thinking set to ${resolved.level}.`, "collab");
+				return;
+			}
+			if (slash.name === "session" && /^delete(?:\s|$)/.test(slash.args.trim())) {
+				this.#send({ t: "error", message: "session delete is not available from a collab guest" }, fromPeer);
+				return;
+			}
+			const spec = lookupBuiltinSlashCommand(slash.name);
+			if (!spec?.handle) {
+				this.#send({ t: "error", message: `/${slash.name} is not available over collab` }, fromPeer);
+				return;
+			}
+			const runtime: SlashCommandRuntime = {
+				session,
+				sessionManager: this.#ctx.sessionManager,
+				settings: this.#ctx.settings,
+				cwd: this.#ctx.sessionManager.getCwd(),
+				output: text => {
+					session.emitNotice("info", String(text), "collab");
+				},
+				warn: text => session.emitNotice("warning", String(text), "collab"),
+				refreshCommands: () => {},
+				reloadPlugins: async () => {},
+				notifyTitleChanged: () => this.#scheduleStateBroadcast(),
+			};
+			const result = await spec.handle(slash, runtime);
+			if (result && "prompt" in result) {
+				this.#send({ t: "error", message: `/${slash.name} requires the terminal interface` }, fromPeer);
+			}
+		} catch (error) {
+			logger.warn("collab guest slash command failed", { command: slash.name, error: String(error) });
+			this.#send(
+				{ t: "error", message: `/${slash.name} failed: ${error instanceof Error ? error.message : String(error)}` },
+				fromPeer,
+			);
+		}
+	}
+
+	async #handleGuestAsr(reqId: number, data: string, mimeType: string, fromPeer: number): Promise<void> {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) {
+			this.#send({ t: "asr-result", reqId, error: "transcription is disabled on a read-only link" }, fromPeer);
+			return;
+		}
+		if (!this.#guestActionsReady()) {
+			this.#send({ t: "asr-result", reqId, error: "host is still starting up" }, fromPeer);
+			return;
+		}
+		if (typeof data !== "string" || data.length === 0 || data.length > MAX_ASR_REQUEST_BASE64) {
+			this.#send({ t: "asr-result", reqId, error: "audio request is empty or too large" }, fromPeer);
+			return;
+		}
+		try {
+			const bytes = Buffer.from(data, "base64");
+			const text = await transcribeAudio(bytes, mimeType);
+			this.#send({ t: "asr-result", reqId, text }, fromPeer);
+		} catch (error) {
+			this.#send(
+				{ t: "asr-result", reqId, error: error instanceof Error ? error.message : String(error) },
+				fromPeer,
+			);
+		}
+	}
+
+	async #handleGuestTts(reqId: number, text: string, fromPeer: number): Promise<void> {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) {
+			this.#send({ t: "tts-result", reqId, error: "speech is disabled on a read-only link" }, fromPeer);
+			return;
+		}
+		if (!this.#guestActionsReady()) {
+			this.#send({ t: "tts-result", reqId, error: "host is still starting up" }, fromPeer);
+			return;
+		}
+		if (typeof text !== "string" || text.trim().length === 0 || text.length > MAX_TTS_REQUEST_CHARS) {
+			this.#send({ t: "tts-result", reqId, error: "text is empty or too long to speak" }, fromPeer);
+			return;
+		}
+		try {
+			const audio = await synthesizeAudio(text);
+			this.#send(
+				{
+					t: "tts-result",
+					reqId,
+					data: audio.data.toString("base64"),
+					mimeType: audio.mimeType,
+				},
+				fromPeer,
+			);
+		} catch (error) {
+			this.#send(
+				{ t: "tts-result", reqId, error: error instanceof Error ? error.message : String(error) },
+				fromPeer,
+			);
+		}
 	}
 
 	async #notifyPromptDropped(fromPeer: number): Promise<void> {

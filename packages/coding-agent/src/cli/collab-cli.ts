@@ -5,6 +5,7 @@
  */
 import { formatAge } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { CollabControlError, type CollabControlOptions, openCollabControl } from "../collab/control";
 import {
 	COLLAB_REGISTRY_VERSION,
 	type CollabHostSnapshot,
@@ -29,6 +30,16 @@ export interface CollabLinkCommandArgs {
 	view: boolean;
 	json: boolean;
 	/** Registry overrides (tests). */
+	registry?: CollabListOptions;
+}
+
+export interface CollabOpenCommandArgs {
+	selector: string;
+	/** Start a view-only room instead of control access. */
+	view: boolean;
+	json: boolean;
+	/** Control/registry overrides (tests). */
+	control?: CollabControlOptions;
 	registry?: CollabListOptions;
 }
 
@@ -91,6 +102,22 @@ export async function runCollabLinkCommand(
 	print: (line: string) => void = line => console.log(line),
 ): Promise<void> {
 	const link = await resolveCollabHostLink(args.selector, args.view ? "view" : "control", args.registry);
+	if (args.json) {
+		const output: CollabLinkJsonOutput = { version: COLLAB_REGISTRY_VERSION, ...link };
+		print(JSON.stringify(output, null, 2));
+		return;
+	}
+	print(link.url);
+}
+
+/** Ask a live interactive session to start hosting, then resolve its new link. */
+export async function runCollabOpenCommand(
+	args: CollabOpenCommandArgs,
+	print: (line: string) => void = line => console.log(line),
+): Promise<void> {
+	const access = args.view ? "view" : "control";
+	const snapshot = await openCollabControl(args.selector, access, args.control);
+	const link = await resolveCollabHostLink(snapshot.instanceId ?? String(snapshot.pid), access, args.registry);
 	if (args.json) {
 		const output: CollabLinkJsonOutput = { version: COLLAB_REGISTRY_VERSION, ...link };
 		print(JSON.stringify(output, null, 2));

@@ -1,5 +1,5 @@
 import type { SessionHeader, SessionState } from "@oh-my-pi/pi-wire";
-import { LogOut, PanelRight } from "lucide-react";
+import { Car, LogOut, PanelRight, Volume2, VolumeX } from "lucide-react";
 import type { ReactNode } from "react";
 import { memo } from "react";
 import type { ConnectionPhase } from "../../lib/client";
@@ -22,6 +22,10 @@ export interface HeaderBarProps {
 	readOnly: boolean;
 	subCount: number;
 	railOpen: boolean;
+	ttsEnabled: boolean;
+	driving: boolean;
+	onToggleTts(): void;
+	onToggleDriving(): void;
 	onToggleRail(): void;
 	onLeave(): void;
 }
@@ -34,6 +38,10 @@ export const HeaderBar = memo(function HeaderBar({
 	readOnly,
 	subCount,
 	railOpen,
+	ttsEnabled,
+	driving,
+	onToggleTts,
+	onToggleDriving,
 	onToggleRail,
 	onLeave,
 }: HeaderBarProps): ReactNode {
@@ -100,6 +108,31 @@ export const HeaderBar = memo(function HeaderBar({
 						))}
 					</span>
 				)}
+				<button
+					type="button"
+					className={driving ? "sh-btn sh-btn-icon sh-btn-on" : "sh-btn sh-btn-icon"}
+					onClick={onToggleDriving}
+					aria-pressed={driving}
+					title={driving ? "leave driving mode" : "driving mode: big microphone button"}
+				>
+					<Car size={14} />
+				</button>
+				<button
+					type="button"
+					className={ttsEnabled ? "sh-btn sh-btn-icon sh-btn-on" : "sh-btn sh-btn-icon"}
+					onClick={onToggleTts}
+					disabled={readOnly}
+					aria-pressed={ttsEnabled}
+					title={
+						readOnly
+							? "speech replies are unavailable on a read-only link"
+							: ttsEnabled
+								? "stop speaking replies aloud"
+								: "speak new replies aloud"
+					}
+				>
+					{ttsEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+				</button>
 				<ThemeToggle />
 				<button
 					type="button"

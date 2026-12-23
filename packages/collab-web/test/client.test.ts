@@ -376,6 +376,23 @@ it("reuses published entries on non-entry frames but not when a new entry lands"
 	expect(snap().entries).toEqual([FIRST]);
 });
 
+it("round-trips ASR and TTS requests through encrypted host frames", async () => {
+	const { client, apply } = guest();
+	const { sent } = captureSent();
+
+	const asr = client.transcribeAudio("AQID", "audio/webm");
+	const asrFrame = sent.find(frame => frame.t === "asr");
+	expect(asrFrame).toEqual({ t: "asr", reqId: expect.any(Number), data: "AQID", mimeType: "audio/webm" });
+	apply({ t: "asr-result", reqId: asrFrame!.reqId, text: "hello" });
+	await expect(asr).resolves.toBe("hello");
+
+	const tts = client.synthesizeSpeech("speak this");
+	const ttsFrame = sent.find(frame => frame.t === "tts");
+	expect(ttsFrame).toEqual({ t: "tts", reqId: expect.any(Number), text: "speak this" });
+	apply({ t: "tts-result", reqId: ttsFrame!.reqId, data: "AQID", mimeType: "audio/wav" });
+	await expect(tts).resolves.toEqual({ data: "AQID", mimeType: "audio/wav" });
+});
+
 it("includes prompt images in the wire frame and omits an empty list", () => {
 	const { sent } = captureSent();
 	const { client } = guest();

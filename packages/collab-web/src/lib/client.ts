@@ -133,6 +133,11 @@ interface PendingTranscript {
 	resolve: (result: TranscriptResult | null) => void;
 	timer: Timer;
 }
+interface PendingSpeech<T> {
+	resolve: (value: T) => void;
+	reject: (error: Error) => void;
+	timer: Timer;
+}
 
 interface PendingHistory {
 	resolve: (loaded: boolean) => void;
@@ -147,6 +152,8 @@ export class GuestClient {
 	readonly #listeners = new Set<() => void>();
 	readonly #pendingTranscripts = new Map<number, PendingTranscript>();
 	readonly #pendingHistory = new Map<number, PendingHistory>();
+	readonly #pendingAsr = new Map<number, PendingSpeech<string>>();
+	readonly #pendingTts = new Map<number, PendingSpeech<{ data: string; mimeType: string }>>();
 	#reqSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
@@ -300,6 +307,32 @@ export class GuestClient {
 		return promise;
 	}
 
+	/** Ask the host to transcribe recorded audio (base64); resolves to text. */
+	transcribeAudio(data: string, mimeType: string): Promise<string> {
+		const reqId = ++this.#reqSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<string>();
+		const timer = setTimeout(() => {
+			this.#pendingAsr.delete(reqId);
+			reject(new Error("transcription timed out"));
+		}, 120_000);
+		this.#pendingAsr.set(reqId, { resolve, reject, timer });
+		this.#socket.send({ t: "asr", reqId, data, mimeType });
+		return promise;
+	}
+
+	/** Ask the host to synthesize text as base64 audio. */
+	synthesizeSpeech(text: string): Promise<{ data: string; mimeType: string }> {
+		const reqId = ++this.#reqSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<{ data: string; mimeType: string }>();
+		const timer = setTimeout(() => {
+			this.#pendingTts.delete(reqId);
+			reject(new Error("speech synthesis timed out"));
+		}, 120_000);
+		this.#pendingTts.set(reqId, { resolve, reject, timer });
+		this.#socket.send({ t: "tts", reqId, text });
+		return promise;
+	}
+
 	/**
 	 * Fetch one older transcript page from the host. No request is sent until
 	 * the reader scrolls to the start of the locally held transcript; the
@@ -425,6 +458,16 @@ export class GuestClient {
 		}
 		this.#pendingTranscripts.clear();
 		this.#clearPendingHistory();
+		for (const [, pending] of this.#pendingAsr) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error("session ended"));
+		}
+		this.#pendingAsr.clear();
+		for (const [, pending] of this.#pendingTts) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error("session ended"));
+		}
+		this.#pendingTts.clear();
 		this.#clearUiRequests();
 		this.#commit();
 		this.#socket.close();
@@ -642,6 +685,27 @@ export class GuestClient {
 							? { kind: "error", message: frame.error }
 							: { kind: "rows", text: frame.text, newSize: frame.newSize },
 					);
+				}
+				break;
+			}
+			case "asr-result": {
+				const pending = this.#pendingAsr.get(frame.reqId);
+				if (pending) {
+					this.#pendingAsr.delete(frame.reqId);
+					clearTimeout(pending.timer);
+					if (frame.error !== undefined) pending.reject(new Error(frame.error));
+					else pending.resolve(frame.text ?? "");
+				}
+				break;
+			}
+			case "tts-result": {
+				const pending = this.#pendingTts.get(frame.reqId);
+				if (pending) {
+					this.#pendingTts.delete(frame.reqId);
+					clearTimeout(pending.timer);
+					if (frame.error !== undefined) pending.reject(new Error(frame.error));
+					else if (frame.data) pending.resolve({ data: frame.data, mimeType: frame.mimeType ?? "audio/wav" });
+					else pending.reject(new Error("host returned no audio"));
 				}
 				break;
 			}

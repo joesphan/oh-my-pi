@@ -84,6 +84,44 @@ it("preserves a whitespace-only host editor draft and keeps submit enabled", () 
 	expect(enabled).toBe(true);
 });
 
+it("does not submit on Enter from a mobile/coarse-pointer keyboard", () => {
+	const event = { key: "Enter", shiftKey: false, nativeEvent: { isComposing: false } } as KeyboardEvent<HTMLTextAreaElement>;
+	expect(shouldSubmitOnEnter(event, false, true)).toBe(false);
+	expect(shouldSubmitOnEnter(event, false, false)).toBe(true);
+});
+
+it("renders the large dedicated microphone control in driving mode", () => {
+	const html = renderToStaticMarkup(
+		<Composer
+			client={guestClient()}
+			phase="live"
+			readOnly={false}
+			uiRequest={null}
+			working={false}
+			queuedMessageCount={0}
+			driving
+		/>,
+	);
+	expect(html).toContain("sh-driving-mic");
+	expect(html).toContain("Tap to dictate");
+	expect(html).toContain("sh-composer-driving");
+});
+
+it("keeps the prompt textarea editable while the relay reconnects", () => {
+	const html = renderToStaticMarkup(
+		<Composer
+			client={guestClient()}
+			phase="reconnecting"
+			readOnly={false}
+			uiRequest={null}
+			working
+			queuedMessageCount={0}
+		/>,
+	);
+	expect(html).toContain("Reconnecting — keep typing");
+	expect(html).not.toMatch(/<textarea[^>]*\sdisabled/);
+});
+
 it.each([
 	["Enter", false, false, false, true],
 	["Enter", true, false, false, false],

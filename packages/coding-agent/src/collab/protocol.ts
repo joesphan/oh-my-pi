@@ -51,6 +51,27 @@ export {
 } from "@oh-my-pi/pi-wire";
 export { DEFAULT_RELAY_URL, ENVELOPE_HEADER_LENGTH, ROOM_ID_BYTES };
 
+/**
+ * Builtin slash commands a collab guest may forward to the host for execution.
+ * Commands outside this list stay local (read-only/UI) or are refused as
+ * host-only; the host validates the same allowlist when a prompt frame starts
+ * with a slash command.
+ */
+export const COLLAB_REMOTE_SLASH_COMMANDS: Record<string, true> = {
+	model: true,
+	models: true,
+	switch: true,
+	effort: true,
+	compact: true,
+	fresh: true,
+	rename: true,
+	shake: true,
+	session: true,
+	context: true,
+	jobs: true,
+	help: true,
+};
+
 export type CollabParticipant = Participant;
 export type AgentSnapshot = WireAgentSnapshot;
 
@@ -108,6 +129,8 @@ export type CollabFrame =
 	 * `file`: the identity of the file read, absent on an error or a start-over.
 	 */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| { t: "asr-result"; reqId: number; text?: string; error?: string }
+	| { t: "tts-result"; reqId: number; data?: string; mimeType?: string; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

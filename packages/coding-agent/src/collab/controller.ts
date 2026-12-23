@@ -16,6 +16,12 @@ import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import type { InteractiveModeContext } from "../modes/types";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
+import {
+	type CollabControlPublication,
+	type CollabControlSnapshot,
+	type CollabControlSource,
+	publishCollabControl,
+} from "./control";
 import { CollabHost, CollabHostStoppedError, CollabRelayUnavailableError } from "./host";
 import type { CollabAccess } from "./registry";
 
@@ -53,6 +59,9 @@ export class CollabController {
 	/** Installed when the first room starts; a process that never hosts never subscribes. */
 	#unsubscribeSessionChange: (() => void) | undefined;
 	#unsubscribeSessionMove: (() => void) | undefined;
+	/** Local IPC endpoint that lets a dashboard/CLI request hosting at will. */
+	#control: CollabControlPublication | undefined;
+	#controlPublishing: Promise<void> | undefined;
 	/** Guests may drive the session only once interactive startup has finished. */
 	#startupComplete = false;
 	#shutdown = false;
@@ -84,6 +93,59 @@ export class CollabController {
 
 	get autoStartMode(): CollabAutoStart {
 		return cfgCollabAutoStart.get(this.#ctx.settings);
+	}
+
+	/**
+	 * Publish the per-process control endpoint so `omp collab open` (and the
+	 * dashboard) can start a room on an already-running interactive session.
+	 * Independent of hosting: the endpoint stays until shutdown.
+	 */
+	startControl(): Promise<void> {
+		if (this.#shutdown || this.#control) return Promise.resolve();
+		if (this.#controlPublishing) return this.#controlPublishing;
+		const publishing = publishCollabControl(this.#controlSource()).then(
+			publication => {
+				this.#controlPublishing = undefined;
+				if (this.#shutdown) {
+					void publication
+						.close()
+						.catch(err => logger.warn("Collab control withdrawal failed", { error: String(err) }));
+					return;
+				}
+				this.#control = publication;
+			},
+			err => {
+				this.#controlPublishing = undefined;
+				logger.warn("Collab control publication failed", { error: String(err) });
+			},
+		);
+		this.#controlPublishing = publishing;
+		return publishing;
+	}
+
+	#controlSource(): CollabControlSource {
+		return {
+			snapshot: () => this.#controlSnapshot(),
+			open: async access => {
+				await this.start({ access });
+				return this.#controlSnapshot();
+			},
+		};
+	}
+
+	#controlSnapshot(): CollabControlSnapshot {
+		const host = this.host;
+		const model = this.#ctx.session.model;
+		return {
+			pid: process.pid,
+			sessionId: this.#ctx.sessionManager.getSessionId(),
+			sessionName: this.#ctx.session.sessionName ?? null,
+			cwd: this.#ctx.sessionManager.getCwd(),
+			model: model ? { provider: model.provider, id: model.id } : null,
+			collab: Boolean(host),
+			instanceId: host?.instanceId ?? null,
+			access: host?.access ?? null,
+		};
 	}
 
 	/**
@@ -212,6 +274,10 @@ export class CollabController {
 		this.#unsubscribeSessionChange = undefined;
 		this.#unsubscribeSessionMove?.();
 		this.#unsubscribeSessionMove = undefined;
+		const control = this.#control;
+		this.#control = undefined;
+		if (control)
+			await control.close().catch(err => logger.warn("Collab control withdrawal failed", { error: String(err) }));
 		// Stop before draining the chain: a room still connecting is aborted at
 		// once instead of holding shutdown for the relay connect timeout.
 		await this.stop(reason);

@@ -86,6 +86,32 @@ function resolveModelSwitch(selector: string, session: AgentSession, settings: S
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 
+/** Result of resolving and applying a model selector without touching the TUI. */
+export type SessionModelSelectorResult = { ok: true; label: string; warning?: string } | { ok: false; error: string };
+
+/**
+ * Apply `/model <selector>` / `/switch <selector>` to a session directly.
+ * Used by collab hosts (remote guest slash commands) where there is no guest
+ * terminal to show a selector or status message.
+ */
+export async function applySessionModelSelector(
+	selector: string,
+	session: AgentSession,
+	settings: Settings,
+): Promise<SessionModelSelectorResult> {
+	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, session, settings);
+	if (!model) return { ok: false, error: `Unknown model: ${selector}` };
+	const speedError = speed && modelSpeedError(model, speed);
+	if (speedError) return { ok: false, error: speedError };
+	try {
+		await session.setModelTemporary(model, thinkingLevel);
+		if (speed) session.setModelSpeed(speed);
+	} catch (error) {
+		return { ok: false, error: errorMessage(error) };
+	}
+	return { ok: true, label: `${model.provider}/${model.id}`, warning };
+}
+
 /** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
 	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);

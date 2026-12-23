@@ -123,9 +123,112 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 	const snap = useGuestSnapshot(client);
 	const [railOpen, setRailOpen] = useState(false);
 	const [selectedId, setSelectedId] = useState<string | null>(null);
+	const [ttsEnabled, setTtsEnabled] = useState(() => {
+		try {
+			return localStorage.getItem("omp.collab.tts") === "1";
+		} catch {
+			return false;
+		}
+	});
+	const [ttsError, setTtsError] = useState<string | null>(null);
+	const [driving, setDriving] = useState(() => {
+		try {
+			return localStorage.getItem("omp.collab.driving") === "1";
+		} catch {
+			return false;
+		}
+	});
 	const autoOpenedRef = useRef(false);
+	const audioCtxRef = useRef<AudioContext | null>(null);
+	const audioSourceRef = useRef<AudioBufferSourceNode | null>(null);
+	const lastSpokenRef = useRef<string | null>(null);
 
 	const subCount = useMemo(() => snap.agents.filter(a => a.kind === "sub").length, [snap.agents]);
+	const lastAssistant = useMemo(() => {
+		for (let i = snap.entries.length - 1; i >= 0; i--) {
+			const entry = snap.entries[i]!;
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const text = entry.message.content
+				.map(block => (block.type === "text" ? block.text : ""))
+				.filter(Boolean)
+				.join("\n")
+				.trim();
+			if (text) return { id: entry.id, text };
+		}
+		return null;
+	}, [snap.entries]);
+
+	const toggleDriving = useCallback((): void => {
+		setDriving(prev => {
+			const next = !prev;
+			try {
+				localStorage.setItem("omp.collab.driving", next ? "1" : "0");
+			} catch {
+				// storage unavailable
+			}
+			return next;
+		});
+	}, []);
+
+	const toggleTts = useCallback((): void => {
+		const next = !ttsEnabled;
+		setTtsEnabled(next);
+		setTtsError(null);
+		try {
+			localStorage.setItem("omp.collab.tts", next ? "1" : "0");
+		} catch {
+			// storage unavailable
+		}
+		if (next) {
+			lastSpokenRef.current = lastAssistant?.id ?? null;
+			try {
+				audioCtxRef.current ??= new AudioContext();
+				void audioCtxRef.current.resume();
+			} catch {
+				// AudioContext unavailable; playback will report on first use.
+			}
+		} else {
+			audioSourceRef.current?.stop();
+			audioSourceRef.current = null;
+		}
+	}, [lastAssistant, ttsEnabled]);
+
+	useEffect(() => {
+		if (!ttsEnabled) {
+			lastSpokenRef.current = lastAssistant?.id ?? null;
+			return;
+		}
+		if (!lastAssistant) return;
+		if (lastSpokenRef.current === null) {
+			// Enabling speaks only messages that arrive after the toggle.
+			lastSpokenRef.current = lastAssistant.id;
+			return;
+		}
+		if (lastSpokenRef.current === lastAssistant.id) return;
+		lastSpokenRef.current = lastAssistant.id;
+		if (snap.readOnly) return;
+		const text = lastAssistant.text.slice(0, 8000);
+		void (async () => {
+			try {
+				const audio = await client.synthesizeSpeech(text);
+				const ctx = (audioCtxRef.current ??= new AudioContext());
+				if (ctx.state === "suspended") await ctx.resume();
+				const binary = atob(audio.data);
+				const bytes = new Uint8Array(binary.length);
+				for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+				const buffer = await ctx.decodeAudioData(bytes.buffer);
+				audioSourceRef.current?.stop();
+				const source = ctx.createBufferSource();
+				source.buffer = buffer;
+				source.connect(ctx.destination);
+				audioSourceRef.current = source;
+				source.start();
+			} catch (err) {
+				setTtsError(err instanceof Error ? err.message : String(err));
+				window.setTimeout(() => setTtsError(null), 4000);
+			}
+		})();
+	}, [client, lastAssistant, snap.readOnly, ttsEnabled]);
 
 	// Task-card agent chips drill into the same drawer the rail uses.
 	const agentIds = useMemo(() => new Set(snap.agents.map(a => a.id)), [snap.agents]);
@@ -157,7 +260,7 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 	const closeDrawer = useCallback(() => setSelectedId(null), []);
 
 	return (
-		<div className="sh-app">
+		<div className={driving ? "sh-app sh-driving" : "sh-app"}>
 			<div className="sh-ambient" />
 			<HeaderBar
 				header={snap.header}
@@ -166,6 +269,10 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 				readOnly={snap.readOnly}
 				subCount={subCount}
 				railOpen={railOpen}
+				ttsEnabled={ttsEnabled}
+				driving={driving}
+				onToggleTts={toggleTts}
+				onToggleDriving={toggleDriving}
 				onToggleRail={toggleRail}
 				onLeave={onLeave}
 			/>
@@ -194,6 +301,7 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 						uiRequest={snap.uiRequest}
 						working={snap.working}
 						queuedMessageCount={snap.state?.queuedMessageCount ?? 0}
+						driving={driving}
 					/>
 				</section>
 				{railOpen && (
@@ -232,6 +340,11 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 				onRejoin={onRejoin}
 				onNewLink={onLeave}
 			/>
+			{ttsError && (
+				<div className="sh-banner sh-banner-error" role="status">
+					TTS: {ttsError}
+				</div>
+			)}
 			<Toasts notices={snap.notices} />
 		</div>
 	);
