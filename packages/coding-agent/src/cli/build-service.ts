@@ -41,7 +41,7 @@ export type UpdateChannel = "stable" | "canary";
 export type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 /** Build service origin used when `PI_BUILD_URL` is unset. */
-export const DEFAULT_BUILD_URL = "https://build.stencil.so";
+export const DEFAULT_BUILD_URL = "https://192.168.0.248:7470";
 
 const BUILD_CHECK_TIMEOUT_MS = 30_000;
 
