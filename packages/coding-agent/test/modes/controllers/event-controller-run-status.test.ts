@@ -1,7 +1,10 @@
 /** The run status `EventController` publishes (title separator + OSC 7501): the main session's run, what a settled turn leaves behind. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgSpeechEnabled, cfgSpeechLength, cfgSpeechMode } from "@oh-my-pi/pi-coding-agent/tts/settings";
+import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
@@ -205,6 +208,58 @@ describe("EventController settle with a queued compaction", () => {
 		await controller.handleEvent(agentEnd([last]));
 		expect(runYieldCompaction).toHaveBeenCalledTimes(runs ? 1 : 0);
 		expect(restoreCompactionQueueToEditor).toHaveBeenCalledTimes(runs ? 0 : 1);
+	});
+});
+
+describe("EventController yield speech", () => {
+	it("stays silent on intermediate turn_end steps and speaks the final reply at agent_end", async () => {
+		cfgSpeechEnabled.set(settings, true);
+		cfgSpeechMode.set(settings, "yield");
+		cfgSpeechLength.set(settings, "long");
+		const speak = vi.spyOn(vocalizer, "speak").mockImplementation(() => {});
+		const { emit, settled } = subscribedController();
+		const interim = assistantMessage([{ type: "text", text: "I will inspect the files first." }], {
+			stopReason: "stop",
+		});
+		const final = assistantMessage([{ type: "text", text: "Done. Both files match." }], { stopReason: "stop" });
+
+		emit(AGENT_START);
+		emit({ type: "turn_end", message: interim, toolResults: [] });
+		await settled();
+		expect(speak).not.toHaveBeenCalled();
+
+		emit(agentEnd([interim, final]));
+		await settled();
+		expect(speak).toHaveBeenCalledTimes(1);
+		expect(speak).toHaveBeenCalledWith("Done. Both files match.", { queue: true });
+	});
+
+	it("does not speak an aborted or failed run", async () => {
+		cfgSpeechEnabled.set(settings, true);
+		cfgSpeechMode.set(settings, "yield");
+		const speak = vi.spyOn(vocalizer, "speak").mockImplementation(() => {});
+		const { emit, settled } = subscribedController();
+
+		emit(AGENT_START);
+		emit(
+			agentEnd([
+				assistantMessage([{ type: "text", text: "Partial." }], {
+					stopReason: "aborted",
+					errorMessage: "interrupted",
+				}),
+			]),
+		);
+		await settled();
+		expect(speak).not.toHaveBeenCalled();
+
+		emit(AGENT_START);
+		emit(
+			agentEnd([
+				assistantMessage([{ type: "text", text: "Failed." }], { stopReason: "error", errorMessage: "boom" }),
+			]),
+		);
+		await settled();
+		expect(speak).not.toHaveBeenCalled();
 	});
 });
 

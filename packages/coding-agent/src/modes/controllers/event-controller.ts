@@ -2395,7 +2395,7 @@ export class EventController {
 	 * Speak streamed assistant output as a side effect of the turn. The mode
 	 * decides which deltas feed the vocalizer (the vocalizer re-checks enabled):
 	 * assistant|all speak text; all also speaks thinking; yield speaks nothing
-	 * live (the final message is spoken at turn end).
+	 * live (the final reply is spoken when the run ends).
 	 */
 	#vocalizeDelta(event: Extract<AgentSessionEvent, { type: "message_update" }>): void {
 		if (!cfgSpeechEnabled.get(settings)) return;
@@ -2409,28 +2409,29 @@ export class EventController {
 	}
 
 	/**
-	 * End-of-turn vocalization: yield mode speaks the final assistant message in
-	 * one shot here (the only mode that is post-hoc); every other mode just makes
-	 * sure the live buffer's trailing partial gets flushed.
+	 * Per-step vocalization for streaming modes: make sure the live buffer's
+	 * trailing partial gets flushed. Yield mode stays silent here because a
+	 * `turn_end` is only one model step; it speaks the final reply at run end.
 	 */
 	#handleTurnEnd(event: Extract<AgentSessionEvent, { type: "turn_end" }>): void {
 		this.#captionStep(event);
 		if (!cfgSpeechEnabled.get(settings)) return;
-		if (cfgSpeechMode.get(settings) !== "yield") {
-			vocalizer.flush();
-			return;
+		if (cfgSpeechMode.get(settings) !== "yield") vocalizer.flush();
+	}
+
+	/** Yield mode reads the run's final reply in one shot after the whole run settles. */
+	#speakYieldReply(event: Extract<AgentSessionEvent, { type: "agent_end" }>): void {
+		if (!cfgSpeechEnabled.get(settings) || cfgSpeechMode.get(settings) !== "yield") return;
+		const message = event.messages.findLast((entry): entry is AssistantMessage => entry.role === "assistant");
+		if (!message) return;
+		const text = extractTextContent(message);
+		if (!text) return;
+		let spoken = selectSpeechExcerpt(text, cfgSpeechLength.get(settings));
+		if (spoken && cfgSpeechAnnounceName.get(settings)) {
+			const name = speechSessionName(this.ctx.sessionManager.getSessionName());
+			if (name) spoken = `${name} says: ${spoken}`;
 		}
-		if (event.message.role !== "assistant") return;
-		if (event.message.stopReason === "aborted") return; // interrupted: never speak the aborted partial
-		const text = extractTextContent(event.message);
-		if (text) {
-			let spoken = selectSpeechExcerpt(text, cfgSpeechLength.get(settings));
-			if (spoken && cfgSpeechAnnounceName.get(settings)) {
-				const name = speechSessionName(this.ctx.sessionManager.getSessionName());
-				if (name) spoken = `${name} says: ${spoken}`;
-			}
-			if (spoken) vocalizer.speak(spoken, { queue: true });
-		}
+		if (spoken) vocalizer.speak(spoken, { queue: true });
 	}
 
 	/**
@@ -2718,7 +2719,7 @@ export class EventController {
 			} else {
 				const mode = cfgSpeechMode.get(settings);
 				// Speak the last partial sentence of a completed message; yield mode
-				// instead speaks the whole final message at turn end.
+				// instead speaks the whole final reply once the run ends.
 				if (mode === "assistant" || mode === "all") vocalizer.flush();
 			}
 		}
@@ -3456,7 +3457,11 @@ export class EventController {
 		}
 		// The user stopped the run themselves: no prediction or toast for it.
 		if (options?.interrupted) return;
-		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
+		const settled = this.#settledRunStatus(event, this.#retryPending);
+		if (settled.state === "done") {
+			this.composerPrediction.request();
+			this.#speakYieldReply(event);
+		}
 		this.sendErrorNotification(event);
 		// A voice call's delegated turn settles quietly (`#settledRunStatus`): no "Complete" toast mid-call.
 		if (!this.ctx.session.activeVoiceCall) this.sendCompletionNotification(event);
