@@ -65,7 +65,8 @@ import {
 import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
 import type { TodoPhase } from "../../tools/details/todo";
 import { proposeDispatchDetails } from "../../tools/resolve";
-import { cfgSpeechEnabled, cfgSpeechMode } from "../../tts/settings";
+import { selectSpeechExcerpt, speechSessionName } from "../../tts/speakable";
+import { cfgSpeechAnnounceName, cfgSpeechEnabled, cfgSpeechLength, cfgSpeechMode } from "../../tts/settings";
 import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import type { TranscriptBlock } from "../../ui/shell";
@@ -2422,7 +2423,14 @@ export class EventController {
 		if (event.message.role !== "assistant") return;
 		if (event.message.stopReason === "aborted") return; // interrupted: never speak the aborted partial
 		const text = extractTextContent(event.message);
-		if (text) vocalizer.speak(text);
+		if (text) {
+			let spoken = selectSpeechExcerpt(text, cfgSpeechLength.get(settings));
+			if (spoken && cfgSpeechAnnounceName.get(settings)) {
+				const name = speechSessionName(this.ctx.sessionManager.getSessionName());
+				if (name) spoken = `${name} says: ${spoken}`;
+			}
+			if (spoken) vocalizer.speak(spoken, { queue: true });
+		}
 	}
 
 	/**

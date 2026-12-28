@@ -52,6 +52,7 @@ import { createCloudSpeechStream } from "./cloud-stream";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_MODELS } from "./models";
 import { SpeakableStream } from "./speakable";
 import { BlockAccumulator, type SpeechEnhancer } from "./speech-enhancer";
+import { acquireSpeechQueue, type SpeechQueueLease } from "./speech-queue";
 import { createStreamingPlayer, DUCK_GAIN } from "./streaming-player";
 import { type TtsStreamHandle, ttsClient } from "./tts-client";
 
@@ -127,6 +128,8 @@ export interface VocalizerPlayer {
  */
 interface EnhancedUtterance {
 	blocks: BlockAccumulator;
+	/** Play through the machine-local speech queue (yield mode). */
+	queue: boolean;
 	/** Segments the (rewritten) prose; also the safety net for leaked markup. */
 	speakable: SpeakableStream;
 	/** Completed blocks held back for coalescing into one rewrite call. */
@@ -144,6 +147,8 @@ interface EnhancedUtterance {
 export class Vocalizer {
 	/** Mechanical mode: open stream session for the current utterance. */
 	#handle: TtsStreamHandle | null = null;
+	/** Queue option for the utterance `speak()` is currently feeding. */
+	#speakQueue = false;
 	/** Mechanical mode: markdown → segment transform for the current utterance. */
 	#speakable: SpeakableStream | null = null;
 	/** Enhanced mode: the utterance currently receiving deltas. */
@@ -274,10 +279,16 @@ export class Vocalizer {
 	/**
 	 * Speak a complete piece of text in one shot (ask questions, yield-mode final
 	 * message): stream it in and immediately close the input. No-op when disabled.
+	 * `queue` holds the machine-local speech lock while this utterance plays.
 	 */
-	speak(text: string): void {
-		this.pushDelta(text);
-		this.flush();
+	speak(text: string, options?: { queue?: boolean }): void {
+		this.#speakQueue = options?.queue === true;
+		try {
+			this.pushDelta(text);
+			this.flush();
+		} finally {
+			this.#speakQueue = false;
+		}
 	}
 
 	/**
@@ -324,7 +335,7 @@ export class Vocalizer {
 	// --- Enhanced pipeline ---------------------------------------------------
 
 	#pushEnhanced(text: string): void {
-		if (!this.#enhanced) this.#enhanced = this.#newEnhancedUtterance();
+		if (!this.#enhanced) this.#enhanced = this.#newEnhancedUtterance(this.#speakQueue);
 		const utterance = this.#enhanced;
 		for (const block of utterance.blocks.push(text)) {
 			utterance.pending.push(block);
@@ -346,7 +357,7 @@ export class Vocalizer {
 		});
 	}
 
-	#newEnhancedUtterance(): EnhancedUtterance {
+	#newEnhancedUtterance(queue: boolean): EnhancedUtterance {
 		const abort = new AbortController();
 		this.#liveAborts.add(abort);
 		return {
@@ -358,6 +369,7 @@ export class Vocalizer {
 			order: Promise.resolve(),
 			handle: null,
 			abort,
+			queue,
 		};
 	}
 
@@ -384,7 +396,7 @@ export class Vocalizer {
 			const spoken = rewritten ?? block;
 			const segments = utterance.speakable.push(spoken.endsWith("\n") ? spoken : `${spoken}\n`);
 			if (segments.length === 0) return;
-			if (!utterance.handle) utterance.handle = this.#openSession(utterance.abort);
+			if (!utterance.handle) utterance.handle = this.#openSession(utterance.abort, utterance.queue);
 			for (const segment of segments) utterance.handle.push(segment);
 		});
 	}
@@ -424,7 +436,7 @@ export class Vocalizer {
 		if (!this.#handle) {
 			const abort = new AbortController();
 			this.#liveAborts.add(abort);
-			this.#handle = this.#openSession(abort);
+			this.#handle = this.#openSession(abort, this.#speakQueue);
 		}
 		for (const segment of segments) this.#handle.push(segment);
 	}
@@ -433,7 +445,7 @@ export class Vocalizer {
 	 * Open a streaming-synthesis session and chain its playback after any
 	 * prior utterance's, so sequential utterances never overlap.
 	 */
-	#openSession(abort: AbortController): TtsStreamHandle {
+	#openSession(abort: AbortController, queue: boolean): TtsStreamHandle {
 		const source = this.#modelSource;
 		const sessionSettings = source?.settings ?? settings;
 		const voice = cfgSpeechVoice.get(sessionSettings) || DEFAULT_TTS_VOICE;
@@ -464,7 +476,7 @@ export class Vocalizer {
 		this.#livePlayers.add(player);
 		this.#chain = this.#chain.then(async () => {
 			try {
-				await this.#play(handle, player, abort.signal);
+				await this.#play(handle, player, abort.signal, queue);
 			} finally {
 				this.#liveAborts.delete(abort);
 				this.#livePlayers.delete(player);
@@ -495,9 +507,24 @@ export class Vocalizer {
 	}
 
 	/** Feed each synthesized segment into the player in arrival order; abort stops it. */
-	async #play(handle: TtsStreamHandle, player: VocalizerPlayer, signal: AbortSignal): Promise<void> {
+	async #play(handle: TtsStreamHandle, player: VocalizerPlayer, signal: AbortSignal, queue: boolean): Promise<void> {
+		let lease: SpeechQueueLease | null = null;
+		if (queue) {
+			try {
+				lease = await acquireSpeechQueue(signal);
+			} catch (error) {
+				// Queueing is coordination, not a gate: play unlocked rather than losing speech.
+				logger.debug("vocalizer: speech queue unavailable", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 		let started = false;
 		try {
+			if (signal.aborted) {
+				player.stop();
+				return;
+			}
 			for await (const chunk of handle.chunks) {
 				if (signal.aborted) break;
 				if (!started) {
@@ -510,12 +537,15 @@ export class Vocalizer {
 				await player.end();
 				return;
 			}
+			player.stop();
 		} catch (error) {
 			logger.debug("vocalizer: stream failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
+			player.stop();
+		} finally {
+			lease?.release();
 		}
-		player.stop();
 	}
 }
 
