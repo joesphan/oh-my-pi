@@ -3,10 +3,10 @@
  * of the local worker stream, backed by the vocalizer's speech chain.
  *
  * Segments are synthesized as WAV through the active candidate in push order;
- * synthesis of the next segment overlaps playback of the current one. A failing
- * candidate is dropped for the rest of the utterance and the segment moves on to
- * the next one; a `local-inference` candidate synthesizes on-device. When every
- * candidate has failed the stream closes, so playback ends instead of stalling.
+ * synthesis of the next segment overlaps playback of the current one. Transient
+ * failures (including OOM/5xx/429/network) retry the same candidate with backoff
+ * before moving on; a `local-inference` candidate synthesizes on-device. When
+ * every candidate has failed the stream closes, so playback ends instead of stalling.
  *
  * The player runs at one rate per utterance, so every chunk is resampled to the
  * rate of the utterance's first chunk.
@@ -37,6 +37,11 @@ class UndecodableSpeechError extends Error {
 
 /** Client statuses that may succeed when the same request is sent again. */
 const TRANSIENT_CLIENT_STATUSES = new Set([408, 425, 429]);
+/** Total attempts for a transient speech failure (initial request plus five retries). */
+const SPEECH_MAX_ATTEMPTS = 6;
+/** First retry delay; doubles on each failed attempt, capped for a bounded wait. */
+const SPEECH_RETRY_BASE_DELAY_MS = 150;
+const SPEECH_RETRY_MAX_DELAY_MS = 4_000;
 
 /**
  * Missing key, undecodable audio, or a non-transient 4xx. A `ValidationError`
@@ -46,6 +51,23 @@ function isPermanentSpeechFailure(error: unknown): boolean {
 	if (error instanceof AIError.MissingApiKeyError || error instanceof UndecodableSpeechError) return true;
 	if (!(error instanceof AIError.ProviderHttpError)) return false;
 	return error.status >= 400 && error.status < 500 && !TRANSIENT_CLIENT_STATUSES.has(error.status);
+}
+
+/** Wait before a retry; resolves false if the utterance was aborted while waiting. */
+function waitForRetry(ms: number, signal: AbortSignal): Promise<boolean> {
+	if (signal.aborted) return Promise.resolve(false);
+	return new Promise(resolve => {
+		let timer: NodeJS.Timeout | undefined;
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve(false);
+		};
+		timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve(true);
+		}, ms);
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
 }
 
 const modelLabel = (model: Model<Api>): string => `${model.provider}/${model.id}`;
@@ -88,17 +110,32 @@ export function createCloudSpeechStream(options: CloudSpeechStreamOptions): TtsS
 	const synthesizeSegment = async (text: string): Promise<TtsAudio | null> => {
 		for (; active < chain.length; active += 1) {
 			const model = chain[active]!;
-			try {
-				return await synthesizeWith(model, text);
-			} catch (error) {
-				if (signal.aborted) return null;
-				const message = error instanceof Error ? error.message : String(error);
-				if (model.api !== "local-inference" && isPermanentSpeechFailure(error)) {
-					options.onPermanentFailure(model);
-					logger.warn("vocalizer: speech model failed permanently", { model: modelLabel(model), error: message });
-				} else {
-					logger.debug("vocalizer: speech candidate failed", { model: modelLabel(model), error: message });
+			let lastError: unknown;
+			for (let attempt = 1; attempt <= SPEECH_MAX_ATTEMPTS; attempt += 1) {
+				try {
+					return await synthesizeWith(model, text);
+				} catch (error) {
+					if (signal.aborted) return null;
+					lastError = error;
+					const retryable = !isPermanentSpeechFailure(error) && !(error instanceof AIError.ValidationError);
+					if (!retryable || attempt >= SPEECH_MAX_ATTEMPTS) break;
+					const delayMs = Math.min(SPEECH_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), SPEECH_RETRY_MAX_DELAY_MS);
+					logger.debug("vocalizer: speech candidate failed; retrying", {
+						model: modelLabel(model),
+						attempt,
+						maxAttempts: SPEECH_MAX_ATTEMPTS,
+						delayMs,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					if (!(await waitForRetry(delayMs, signal))) return null;
 				}
+			}
+			const message = lastError instanceof Error ? lastError.message : String(lastError);
+			if (model.api !== "local-inference" && isPermanentSpeechFailure(lastError)) {
+				options.onPermanentFailure(model);
+				logger.warn("vocalizer: speech model failed permanently", { model: modelLabel(model), error: message });
+			} else {
+				logger.debug("vocalizer: speech candidate failed", { model: modelLabel(model), error: message });
 			}
 		}
 		logger.warn("vocalizer: every speech model failed; the rest of the utterance is silent", {

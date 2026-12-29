@@ -93,24 +93,29 @@ export function resolveLocalSpeechModelId(source: VocalizerModelSource): string 
 }
 
 /**
- * Speech-role candidates the vocalizer can play, in chain order: local models,
- * plus (with `speech.cloud` on) explicitly configured cloud speech models that
- * return WAV. With `speech.cloud` off, or for unconfigured cloud defaults,
- * speech stays on-device. `models.offline` admits only the session provider's
- * models, as for {@link resolveLocalSpeechModelId}.
+ * Speech-role candidates the vocalizer can play, in chain order. With
+ * `speech.cloud` on, explicitly configured WAV-capable cloud speech models
+ * replace the local fallback entirely so a cloud failure never switches voices.
+ * With `speech.cloud` off, or for unconfigured cloud defaults, speech stays
+ * on-device. `models.offline` admits only the session provider's models, as for
+ * {@link resolveLocalSpeechModelId}.
  */
 export function resolveVocalizerSpeechChain(source: VocalizerModelSource): Model<Api>[] {
 	const pool = roleCandidatePool("speech", source.settings, source.registry);
 	const allowCloud = cfgSpeechCloud.get(source.settings);
 	const offline = cfgOffline.get(source.settings);
-	return resolveRoleChain("speech", source.settings, pool)
-		.filter(
-			({ model, explicit }) =>
-				(!offline || model.provider === source.getSessionProvider?.()) &&
-				(model.api === "local-inference" ||
-					(explicit && allowCloud && isSpeechApi(model.api) && speechModelSupportsFormat(model, "wav"))),
-		)
-		.map(candidate => candidate.model);
+	const candidates = resolveRoleChain("speech", source.settings, pool).filter(
+		({ model, explicit }) =>
+			(!offline || model.provider === source.getSessionProvider?.()) &&
+			(model.api === "local-inference" ||
+				(explicit && allowCloud && isSpeechApi(model.api) && speechModelSupportsFormat(model, "wav"))),
+	);
+	const explicitCloud = candidates.some(
+		({ model, explicit }) => explicit && allowCloud && model.api !== "local-inference",
+	);
+	return (explicitCloud ? candidates.filter(({ model }) => model.api !== "local-inference") : candidates).map(
+		candidate => candidate.model,
+	);
 }
 
 export interface VocalizerPlayer {
@@ -451,25 +456,25 @@ export class Vocalizer {
 		const voice = cfgSpeechVoice.get(sessionSettings) || DEFAULT_TTS_VOICE;
 		const speed = cfgSpeechSpeed.get(sessionSettings);
 		const now = Date.now();
-		const chain = source
-			? resolveVocalizerSpeechChain(source).filter(
-					model => (this.#cloudCooldowns.get(`${model.provider}/${model.id}`) ?? 0) <= now,
-				)
-			: [];
+		const configured = source ? resolveVocalizerSpeechChain(source) : [];
+		const cloudConfigured = configured.some(model => model.api !== "local-inference");
+		const chain = configured.filter(model => (this.#cloudCooldowns.get(`${model.provider}/${model.id}`) ?? 0) <= now);
 		const first = chain[0];
-		// A local head streams through the worker; a cloud head synthesizes per segment.
-		const handle =
-			source && first && first.api !== "local-inference"
-				? createCloudSpeechStream({
-						chain,
-						resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),
-						localVoice: voice,
-						localSpeed: speed,
-						onPermanentFailure: model =>
-							this.#cloudCooldowns.set(`${model.provider}/${model.id}`, Date.now() + CLOUD_FAILURE_COOLDOWN_MS),
-						signal: abort.signal,
-					})
-				: ttsClient.synthesizeStream(first?.id ?? TTS_LOCAL_MODELS[0].key, { voice, speed, signal: abort.signal });
+		// A local head streams through the worker; a cloud head synthesizes per
+		// segment. A cloud-only chain that is cooling down stays silent rather
+		// than silently switching to the local worker/voice.
+		const useCloudStream = source && (first ? first.api !== "local-inference" : cloudConfigured);
+		const handle = useCloudStream
+			? createCloudSpeechStream({
+					chain,
+					resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),
+					localVoice: voice,
+					localSpeed: speed,
+					onPermanentFailure: model =>
+						this.#cloudCooldowns.set(`${model.provider}/${model.id}`, Date.now() + CLOUD_FAILURE_COOLDOWN_MS),
+					signal: abort.signal,
+				})
+			: ttsClient.synthesizeStream(first?.id ?? TTS_LOCAL_MODELS[0].key, { voice, speed, signal: abort.signal });
 		const player = this.#createPlayer();
 		player.setGain(this.#ducked ? DUCK_GAIN : 1);
 		this.#liveAborts.add(abort);
