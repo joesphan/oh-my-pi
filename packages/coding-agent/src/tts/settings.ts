@@ -82,6 +82,37 @@ export const cfgSpeechMode = register({
 	},
 });
 
+export const cfgSpeechLength = register({
+	id: "speech.length",
+	type: "enum",
+	values: ["short", "medium", "long"] as const,
+	default: "long",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Speech Vocalization Length",
+		description:
+			"How much of the final message yield mode speaks: short = first sentence, medium = first paragraph, long = the whole reply",
+		options: [
+			{ value: "short", label: "Short (first sentence)" },
+			{ value: "medium", label: "Medium (first paragraph)" },
+			{ value: "long", label: "Long (whole reply)" },
+		],
+	},
+});
+
+export const cfgSpeechAnnounceName = register({
+	id: "speech.announceName",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Announce Session Name",
+		description: "Prefix yield-mode speech with the cleaned session name so you know which conversation is speaking",
+	},
+});
+
 export const cfgSpeechEnhanced = register({
 	id: "speech.enhanced",
 	type: "boolean",

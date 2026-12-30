@@ -113,7 +113,7 @@ describe("resolveVocalizerSpeechChain", () => {
 			getSessionProvider: () => provider,
 		}).map(model => model.id);
 
-	test("admits only explicitly configured WAV-capable cloud models, and only with speech.cloud on", () => {
+	test("admits only explicitly configured WAV-capable cloud models, and drops local fallback for cloud speech", () => {
 		const cloudIds = (settings: Settings) =>
 			ids(settings).filter(id => ["eleven", "gemini-tts", "mp3-tts"].includes(id));
 		// Unconfigured cloud defaults never leave the device.
@@ -137,14 +137,15 @@ describe("resolveVocalizerSpeechChain", () => {
 });
 
 describe("cloud speech vocalizer", () => {
-	test("fails over mid-utterance and resamples the fallback to the utterance's first rate", async () => {
+	test("fails over mid-utterance after a permanent error and resamples to the utterance's first rate", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const settings = cloudSettings(["gw/gemini-tts"]);
 		const localStream = stubLocalStream();
 		const requests: Array<{ model: string; format: string }> = [];
 		const { vocalizer, recording } = cloudVocalizer(settings, async (model, request) => {
 			requests.push({ model: model.id, format: request.format });
 			if (model.id === "eleven") {
-				if (requests.length > 1) throw new ProviderHttpError("gw/eleven speech API failed (503)", 503);
+				if (requests.length > 1) throw new ProviderHttpError("gw/eleven speech API failed (401)", 401);
 				return wavResult([0.1, 0.2, 0.3, 0.4], 24_000);
 			}
 			return wavResult([0, 0.5, 1, 0.5], 48_000);
@@ -164,28 +165,49 @@ describe("cloud speech vocalizer", () => {
 		expect(recording.written[1]![1]).toBeCloseTo(1, 3);
 	});
 
-	test.each([
-		{ name: "a 401", error: () => new ProviderHttpError("failed (401)", 401), requests: 1 },
-		{ name: "a 503", error: () => new ProviderHttpError("failed (503)", 503), requests: 2 },
-		{ name: "a 429", error: () => new ProviderHttpError("failed (429)", 429), requests: 2 },
-		{ name: "a ValidationError", error: () => new ValidationError("input exceeds the limit"), requests: 2 },
-	])("after $name, the next utterance sends $requests request(s) in total", async ({ error, requests }) => {
+	test("retries a transient OOM/502 response on the same cloud model without local fallback", async () => {
 		const settings = cloudSettings();
-		vi.spyOn(logger, "warn").mockImplementation(() => {});
-		stubLocalStream();
+		const localStream = stubLocalStream();
 		const sent: string[] = [];
-		const { vocalizer } = cloudVocalizer(settings, async model => {
+		const { vocalizer, recording } = cloudVocalizer(settings, async model => {
 			sent.push(model.id);
-			if (sent.length === 1) throw error();
+			if (sent.length === 1) throw new ProviderHttpError("gw/eleven speech API failed (502)", 502);
 			return wavResult([0.25], 24_000);
 		});
 
-		await speakEach(vocalizer, "Hello there.", "Still there?");
+		await speakEach(vocalizer, "Hello there.");
 
-		expect(sent.length).toBe(requests);
+		expect(sent).toEqual(["eleven", "eleven"]);
+		expect(localStream).not.toHaveBeenCalled();
+		expect(recording.written).toHaveLength(1);
 	});
 
-	test("speaks locally while a permanently failed model cools down, then retries it", async () => {
+	test.each([
+		{ name: "a 401", error: () => new ProviderHttpError("failed (401)", 401), requests: 1 },
+		{ name: "a 503", error: () => new ProviderHttpError("failed (503)", 503), requests: 3 },
+		{ name: "a 429", error: () => new ProviderHttpError("failed (429)", 429), requests: 3 },
+		{ name: "a ValidationError", error: () => new ValidationError("input exceeds the limit"), requests: 2 },
+	])(
+		"after $name, two utterances send $requests request(s) in total without local fallback",
+		async ({ error, requests }) => {
+			const settings = cloudSettings();
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const localStream = stubLocalStream();
+			const sent: string[] = [];
+			const { vocalizer } = cloudVocalizer(settings, async model => {
+				sent.push(model.id);
+				if (sent.length === 1) throw error();
+				return wavResult([0.25], 24_000);
+			});
+
+			await speakEach(vocalizer, "Hello there.", "Still there?");
+
+			expect(sent.length).toBe(requests);
+			expect(localStream).not.toHaveBeenCalled();
+		},
+	);
+
+	test("stays silent while a permanently failed cloud model cools down, then retries it without local fallback", async () => {
 		const settings = cloudSettings();
 		const localStream = stubLocalStream();
 		const warnings: string[] = [];
@@ -201,7 +223,7 @@ describe("cloud speech vocalizer", () => {
 
 		await speakEach(vocalizer, "Hello there.", "Still there?");
 		expect(sent).toEqual(["eleven"]);
-		expect(localStream).toHaveBeenCalledTimes(1);
+		expect(localStream).not.toHaveBeenCalled();
 		expect(recording.written).toEqual([]);
 		// One for the failed model, one for the exhausted chain.
 		expect(warnings).toHaveLength(2);
@@ -209,5 +231,6 @@ describe("cloud speech vocalizer", () => {
 		now.mockReturnValue(1_000_000 + 5 * 60_000);
 		await speakEach(vocalizer, "Fixed now?");
 		expect(sent).toEqual(["eleven", "eleven"]);
+		expect(localStream).not.toHaveBeenCalled();
 	});
 });

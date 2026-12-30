@@ -47,10 +47,22 @@ const MAX_SEGMENT = 280;
 
 /** Sentence-ending punctuation, optional closers, then whitespace. */
 const SENTENCE_BOUNDARY_RE = /[.!?…]+[)\]"'»”’]*\s/g;
+/** Sentence-ending punctuation at whitespace or end-of-text, for one-shot excerpts. */
+const SENTENCE_END_BOUNDARY_RE = /[.!?…]+[)\]"'»”’]*(?:\s|$)/g;
 /** Clause punctuation followed by whitespace — early-cut and force-split points. */
 const CLAUSE_BOUNDARY_RE = /[,;:—–]\s/g;
 /** Abbreviations whose trailing dot is not a sentence boundary. */
 const ABBREVIATION_RE = /(?:^|\s)(?:e\.g|i\.e|etc|vs|Mr|Mrs|Ms|Dr|St|No)\.$/i;
+/** First blank line ends a paragraph excerpt. */
+const PARAGRAPH_BREAK_RE = /\r?\n[ \t]*\r?\n/;
+/** First Markdown block after a line break: heading, list, quote, fence, table. */
+const BLOCK_START_LINE_RE = /\r?\n(?=[ \t]*(?:#{1,6}[ \t]|[-*+][ \t]|\d{1,3}[.)][ \t]|>[ \t]?|`{3}|~{3}|\|))/;
+/** Tab/session title cleanup for spoken name announcements. */
+const LEADING_NON_WORD_RE = /^[^\p{L}\p{N}]+/u;
+const PUNCTUATION_RE = /[^\p{L}\p{N}\s]+/gu;
+const MAX_SPEECH_NAME_LENGTH = 80;
+/** How much of the final yield-mode reply to speak. */
+export type SpeechLength = "short" | "medium" | "long";
 
 /** Line-start prefixes that may still grow into a block marker. */
 const UNDECIDED_PREFIX_RE = /^(?:#{1,6}|[-*+]|-{2,}|\*{2,}|_{2,}|\d{1,3}|\d{1,3}[.)]|>+|`{1,2}|~{1,2})$/;
@@ -108,9 +120,10 @@ function normalizeSpeakable(raw: string): string {
  * Earliest sentence boundary at or past `min` chars; -1 when none. Skips cuts
  * that would strand an unclosed inline-code span or split an abbreviation.
  */
-function findSentenceCut(text: string, min: number): number {
-	SENTENCE_BOUNDARY_RE.lastIndex = 0;
-	for (let match = SENTENCE_BOUNDARY_RE.exec(text); match; match = SENTENCE_BOUNDARY_RE.exec(text)) {
+function findSentenceCut(text: string, min: number, includeEnd = false): number {
+	const boundary = includeEnd ? SENTENCE_END_BOUNDARY_RE : SENTENCE_BOUNDARY_RE;
+	boundary.lastIndex = 0;
+	for (let match = boundary.exec(text); match; match = boundary.exec(text)) {
 		const cut = match.index + match[0].length;
 		if (cut < min) continue;
 		const head = text.slice(0, cut);
@@ -119,6 +132,36 @@ function findSentenceCut(text: string, min: number): number {
 		return cut;
 	}
 	return -1;
+}
+
+/**
+ * Select the yield-mode excerpt: long keeps the whole reply, medium stops at
+ * the first blank-line paragraph break, short keeps the first sentence or
+ * opener block and never reads a following bullet list.
+ */
+export function selectSpeechExcerpt(text: string, length: SpeechLength): string {
+	if (length === "long") return text;
+	if (length === "medium") {
+		const breakAt = text.search(PARAGRAPH_BREAK_RE);
+		return breakAt === -1 ? text : text.slice(0, breakAt).trimEnd();
+	}
+	const trimmed = text.trim();
+	const sentenceCut = findSentenceCut(trimmed, 0, true);
+	const paragraphCut = trimmed.search(PARAGRAPH_BREAK_RE);
+	const blockCut = trimmed.search(BLOCK_START_LINE_RE);
+	let cut = sentenceCut;
+	if (paragraphCut !== -1 && (cut === -1 || paragraphCut < cut)) cut = paragraphCut;
+	if (blockCut !== -1 && (cut === -1 || blockCut < cut)) cut = blockCut;
+	return cut === -1 ? trimmed : trimmed.slice(0, cut).trim();
+}
+
+/** Clean a tab/session name for TTS; undefined when nothing usable remains or it is too long. */
+export function speechSessionName(name: string | undefined): string | undefined {
+	if (!name) return undefined;
+	const head = name.replace(LEADING_NON_WORD_RE, "").split(/[:\n]/, 1)[0] ?? "";
+	const cleaned = head.replace(PUNCTUATION_RE, "").replace(/\s+/g, " ").trim();
+	if (cleaned.length === 0 || cleaned.length > MAX_SPEECH_NAME_LENGTH) return undefined;
+	return cleaned;
 }
 
 /** Earliest clause boundary at or past `min` chars; -1 when none. */
