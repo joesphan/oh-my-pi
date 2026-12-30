@@ -55,6 +55,8 @@ const CLAUSE_BOUNDARY_RE = /[,;:—–]\s/g;
 const ABBREVIATION_RE = /(?:^|\s)(?:e\.g|i\.e|etc|vs|Mr|Mrs|Ms|Dr|St|No)\.$/i;
 /** First blank line ends a paragraph excerpt. */
 const PARAGRAPH_BREAK_RE = /\r?\n[ \t]*\r?\n/;
+/** First Markdown block after a line break: heading, list, quote, fence, table. */
+const BLOCK_START_LINE_RE = /\r?\n(?=[ \t]*(?:#{1,6}[ \t]|[-*+][ \t]|\d{1,3}[.)][ \t]|>[ \t]?|`{3}|~{3}|\|))/;
 /** Tab/session title cleanup for spoken name announcements. */
 const LEADING_NON_WORD_RE = /^[^\p{L}\p{N}]+/u;
 const PUNCTUATION_RE = /[^\p{L}\p{N}\s]+/gu;
@@ -134,7 +136,8 @@ function findSentenceCut(text: string, min: number, includeEnd = false): number 
 
 /**
  * Select the yield-mode excerpt: long keeps the whole reply, medium stops at
- * the first blank-line paragraph break, short keeps the first sentence.
+ * the first blank-line paragraph break, short keeps the first sentence or
+ * opener block and never reads a following bullet list.
  */
 export function selectSpeechExcerpt(text: string, length: SpeechLength): string {
 	if (length === "long") return text;
@@ -142,8 +145,14 @@ export function selectSpeechExcerpt(text: string, length: SpeechLength): string 
 		const breakAt = text.search(PARAGRAPH_BREAK_RE);
 		return breakAt === -1 ? text : text.slice(0, breakAt).trimEnd();
 	}
-	const cut = findSentenceCut(text, 0, true);
-	return cut === -1 ? text.trim() : text.slice(0, cut).trim();
+	const trimmed = text.trim();
+	const sentenceCut = findSentenceCut(trimmed, 0, true);
+	const paragraphCut = trimmed.search(PARAGRAPH_BREAK_RE);
+	const blockCut = trimmed.search(BLOCK_START_LINE_RE);
+	let cut = sentenceCut;
+	if (paragraphCut !== -1 && (cut === -1 || paragraphCut < cut)) cut = paragraphCut;
+	if (blockCut !== -1 && (cut === -1 || blockCut < cut)) cut = blockCut;
+	return cut === -1 ? trimmed : trimmed.slice(0, cut).trim();
 }
 
 /** Clean a tab/session name for TTS; undefined when nothing usable remains or it is too long. */

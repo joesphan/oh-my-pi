@@ -33,6 +33,19 @@ describe("selectSpeechExcerpt", () => {
 		expect(selectSpeechExcerpt("Terminal sentence!", "short")).toBe("Terminal sentence!");
 		expect(selectSpeechExcerpt("  Unpunctuated reply  ", "short")).toBe("Unpunctuated reply");
 	});
+
+	test("short stops before a bullet list after an unpunctuated opener", () => {
+		expect(selectSpeechExcerpt("Here's what changed:\n- Fixed A\n- Fixed B", "short")).toBe("Here's what changed:");
+		expect(selectSpeechExcerpt("Here's what changed:\n\n1. First\n2. Second", "short")).toBe("Here's what changed:");
+		expect(selectSpeechExcerpt("Summary:\n### Details\nMore text", "short")).toBe("Summary:");
+		expect(selectSpeechExcerpt("First item\n- Second item", "short")).toBe("First item");
+	});
+
+	test("short keeps the first sentence before a following list", () => {
+		expect(selectSpeechExcerpt("I fixed it.\n- A\n- B", "short")).toBe("I fixed it.");
+		expect(selectSpeechExcerpt("I fixed it.\n\n- A\n- B", "short")).toBe("I fixed it.");
+		expect(selectSpeechExcerpt("- First item\n- Second item", "short")).toBe("- First item");
+	});
 });
 
 describe("speechSessionName", () => {
